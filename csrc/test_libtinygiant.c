@@ -328,6 +328,174 @@ int main(void) {
         }
     }
 
+    /* Test 6: Attention decode fails closed past kv_max / out-of-bounds pos */
+    printf("Test 6: Attention decode window bounds (f32 + Q4_K)\n");
+    {
+        enum {
+            EDIM = 256,
+            NH = 2,
+            NKV = 1,
+            HD = 8,
+            QDIM = NH * HD,
+            KVDIM = NKV * HD,
+            KVMAX = 4
+        };
+        int bpr_e = EDIM / QK_K;
+        int bpr_q = QDIM / QK_K; /* QDIM=16 < QK_K; wo uses EDIM or we use QDIM=256 */
+        (void)bpr_q;
+        /* Use QDIM = EDIM (32 heads * 8 = 256) so wo_q4 has ncols = 256 = QK_K */
+        enum { NH_Q4 = 32, QDIM_Q4 = NH_Q4 * HD }; /* 256 */
+
+        float *wq = calloc((size_t)QDIM_Q4 * EDIM, sizeof(float));
+        float *wk = calloc((size_t)KVDIM * EDIM, sizeof(float));
+        float *wv = calloc((size_t)KVDIM * EDIM, sizeof(float));
+        float *wo = calloc((size_t)EDIM * QDIM_Q4, sizeof(float));
+        float q_norm[HD], k_norm[HD];
+        for (int i = 0; i < HD; i++) { q_norm[i] = 1.0f; k_norm[i] = 1.0f; }
+        for (int i = 0; i < QDIM_Q4 * EDIM; i++) wq[i] = 0.01f;
+        for (int i = 0; i < KVDIM * EDIM; i++) { wk[i] = 0.01f; wv[i] = 0.01f; }
+        for (int i = 0; i < EDIM * QDIM_Q4; i++) wo[i] = 0.01f;
+
+        uint8_t *wq_q4 = malloc((size_t)QDIM_Q4 * bpr_e * Q4K_BSIZE);
+        uint8_t *wk_q4 = malloc((size_t)KVDIM * bpr_e * Q4K_BSIZE);
+        uint16_t *wv_f16 = calloc((size_t)KVDIM * EDIM, sizeof(uint16_t));
+        uint8_t *wo_q4 = malloc((size_t)EDIM * (QDIM_Q4 / QK_K) * Q4K_BSIZE);
+        for (int r = 0; r < QDIM_Q4; r++)
+            fill_q4k_block(wq_q4 + (size_t)r * bpr_e * Q4K_BSIZE, r + 1);
+        for (int r = 0; r < KVDIM; r++)
+            fill_q4k_block(wk_q4 + (size_t)r * bpr_e * Q4K_BSIZE, r + 101);
+        for (int i = 0; i < KVDIM * EDIM; i++)
+            wv_f16[i] = 0x3400; /* ~0.25 */
+        for (int r = 0; r < EDIM; r++)
+            fill_q4k_block(wo_q4 + (size_t)r * Q4K_BSIZE, r + 201);
+
+        float kv_k[NKV * KVMAX * HD];
+        float kv_v[NKV * KVMAX * HD];
+        float rope_cos[KVMAX * (HD / 2)];
+        float rope_sin[KVMAX * (HD / 2)];
+        for (int i = 0; i < KVMAX * (HD / 2); i++) {
+            rope_cos[i] = 1.0f;
+            rope_sin[i] = 0.0f;
+        }
+        float input[EDIM], output[EDIM];
+        for (int i = 0; i < EDIM; i++) input[i] = 0.05f;
+
+        int ok = 1;
+
+        /* F32: valid step at kv_len = KVMAX - 1, pos = KVMAX - 1 */
+        memset(kv_k, 0, sizeof(kv_k));
+        memset(kv_v, 0, sizeof(kv_v));
+        for (int i = 0; i < EDIM; i++) output[i] = 123.0f;
+        int rc = tg_attention_decode(
+            wq, wk, wv, wo, q_norm, k_norm,
+            kv_k, kv_v, KVMAX - 1, KVMAX,
+            rope_cos, rope_sin, input, output,
+            EDIM, NH_Q4, NKV, HD, KVMAX - 1);
+        if (rc != 0 || isnan(output[0])) {
+            printf("  FAIL: f32 valid boundary step rc=%d\n", rc);
+            ok = 0;
+        }
+
+        /* F32: kv_len == KVMAX must fail closed without touching output */
+        for (int i = 0; i < EDIM; i++) output[i] = -99.0f;
+        rc = tg_attention_decode(
+            wq, wk, wv, wo, q_norm, k_norm,
+            kv_k, kv_v, KVMAX, KVMAX,
+            rope_cos, rope_sin, input, output,
+            EDIM, NH_Q4, NKV, HD, 0);
+        if (rc == 0 || output[0] != -99.0f) {
+            printf("  FAIL: f32 kv_len==kv_max rc=%d out[0]=%f\n", rc, output[0]);
+            ok = 0;
+        }
+
+        /* F32: pos == KVMAX must fail closed before RoPE without touching output or kv_k */
+        for (int i = 0; i < EDIM; i++) output[i] = -77.0f;
+        float saved_k0 = kv_k[0];
+        kv_k[0] = 42.5f;
+        rc = tg_attention_decode(
+            wq, wk, wv, wo, q_norm, k_norm,
+            kv_k, kv_v, 0, KVMAX,
+            rope_cos, rope_sin, input, output,
+            EDIM, NH_Q4, NKV, HD, KVMAX);
+        if (rc == 0 || output[0] != -77.0f || kv_k[0] != 42.5f) {
+            printf("  FAIL: f32 pos==kv_max rc=%d out[0]=%f\n", rc, output[0]);
+            ok = 0;
+        }
+        kv_k[0] = saved_k0;
+
+        /* F32: negative kv_len and pos must fail closed */
+        if (tg_attention_decode(wq, wk, wv, wo, q_norm, k_norm,
+                                kv_k, kv_v, -1, KVMAX, rope_cos, rope_sin,
+                                input, output, EDIM, NH_Q4, NKV, HD, 0) == 0 ||
+            tg_attention_decode(wq, wk, wv, wo, q_norm, k_norm,
+                                kv_k, kv_v, 0, KVMAX, rope_cos, rope_sin,
+                                input, output, EDIM, NH_Q4, NKV, HD, -1) == 0) {
+            printf("  FAIL: f32 negative index accepted\n");
+            ok = 0;
+        }
+
+        /* Q4: valid step at kv_len = KVMAX - 1 */
+        memset(kv_k, 0, sizeof(kv_k));
+        memset(kv_v, 0, sizeof(kv_v));
+        for (int i = 0; i < EDIM; i++) output[i] = 123.0f;
+        rc = tg_attention_decode_q4(
+            wq_q4, wk_q4, wv_f16, wo_q4, q_norm, k_norm,
+            kv_k, kv_v, KVMAX - 1, KVMAX,
+            rope_cos, rope_sin, input, output,
+            EDIM, NH_Q4, NKV, HD, KVMAX - 1);
+        if (rc != 0 || isnan(output[0])) {
+            printf("  FAIL: q4 valid boundary step rc=%d\n", rc);
+            ok = 0;
+        }
+
+        /* Q4: kv_len == KVMAX must fail closed without touching output */
+        for (int i = 0; i < EDIM; i++) output[i] = -88.0f;
+        rc = tg_attention_decode_q4(
+            wq_q4, wk_q4, wv_f16, wo_q4, q_norm, k_norm,
+            kv_k, kv_v, KVMAX, KVMAX,
+            rope_cos, rope_sin, input, output,
+            EDIM, NH_Q4, NKV, HD, 0);
+        if (rc == 0 || output[0] != -88.0f) {
+            printf("  FAIL: q4 kv_len==kv_max rc=%d out[0]=%f\n", rc, output[0]);
+            ok = 0;
+        }
+
+        /* Q4: pos == KVMAX must fail closed before RoPE without touching output or kv_k */
+        for (int i = 0; i < EDIM; i++) output[i] = -66.0f;
+        kv_k[0] = 33.25f;
+        rc = tg_attention_decode_q4(
+            wq_q4, wk_q4, wv_f16, wo_q4, q_norm, k_norm,
+            kv_k, kv_v, 0, KVMAX,
+            rope_cos, rope_sin, input, output,
+            EDIM, NH_Q4, NKV, HD, KVMAX);
+        if (rc == 0 || output[0] != -66.0f || kv_k[0] != 33.25f) {
+            printf("  FAIL: q4 pos==kv_max rc=%d out[0]=%f\n", rc, output[0]);
+            ok = 0;
+        }
+
+        /* tg_transformer_layer propagates error before modifying x */
+        float x_buf[EDIM];
+        for (int i = 0; i < EDIM; i++) x_buf[i] = 7.5f;
+        rc = tg_transformer_layer(
+            wq, wk, wv, wo, q_norm, q_norm, k_norm, q_norm,
+            kv_k, kv_v, KVMAX, KVMAX, rope_cos, rope_sin,
+            NULL, NULL, NULL, NULL, NULL, 0,
+            x_buf, EDIM, EDIM, NH_Q4, NKV, HD, KVMAX);
+        if (rc == 0 || x_buf[0] != 7.5f) {
+            printf("  FAIL: tg_transformer_layer past window rc=%d x[0]=%f\n", rc, x_buf[0]);
+            ok = 0;
+        }
+
+        free(wq); free(wk); free(wv); free(wo);
+        free(wq_q4); free(wk_q4); free(wv_f16); free(wo_q4);
+
+        if (ok) {
+            printf("  PASS (C attention fails closed past window)\n\n");
+        } else {
+            pass = 0;
+        }
+    }
+
     printf("==================================\n");
     printf("Result: %s\n", pass ? "ALL TESTS PASSED" : "SOME TESTS FAILED");
     return pass ? 0 : 1;

@@ -51,8 +51,24 @@ def cmd_generate():
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--top-p", type=float, default=0.9)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--max-context", type=int, default=4096,
+                        help=(
+                            "Maximum context window in tokens (prompt + completion). "
+                            "Larger values increase RAM usage for the KV cache. "
+                            "Must not exceed the model's native limit (default: 4096)."
+                        ))
     _add_profile_arg(parser)
     args = parser.parse_args()
+
+    if args.max_context < 1:
+        print(f"ERROR: --max-context must be >= 1, got {args.max_context}", file=sys.stderr)
+        sys.exit(1)
+    if args.tokens < 0:
+        print(f"ERROR: --tokens must be >= 0, got {args.tokens}", file=sys.stderr)
+        sys.exit(1)
+    if args.calibrate < 0:
+        print(f"ERROR: --calibrate must be >= 0, got {args.calibrate}", file=sys.stderr)
+        sys.exit(1)
 
     model_path = os.path.expanduser(args.model)
     cache_dir = os.path.expanduser(args.cache)
@@ -76,8 +92,34 @@ def cmd_generate():
     tokens, llm = _tokenize(model_path, args.prompt)
     print(f"Tokens: {tokens} ({len(tokens)} tokens)")
 
+    # Enforce context limit before loading the model
+    total_needed = len(tokens) + args.tokens
+    if total_needed > args.max_context:
+        print(
+            f"ERROR: Request requires {total_needed} tokens "
+            f"({len(tokens)} prompt + {args.tokens} --tokens) "
+            f"but context window is {args.max_context}. "
+            f"Reduce --tokens, shorten --prompt, or increase --max-context.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if args.calibrate > 0 and len(tokens) + args.calibrate > args.max_context:
+        print(
+            f"ERROR: Calibration requires {len(tokens) + args.calibrate} tokens "
+            f"({len(tokens)} prompt + {args.calibrate} --calibrate) "
+            f"but context window is {args.max_context}. "
+            f"Reduce --calibrate or increase --max-context.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     # Build engine
-    engine = NWSEngine(model_path, cache_dir, profile=decision.selected)
+    try:
+        engine = NWSEngine(model_path, cache_dir, profile=decision.selected,
+                           max_context=args.max_context)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
 
     # Pin experts
     engine.pin_experts(args.pin, calibrate_tokens=args.calibrate, prompt_tokens=tokens)

@@ -32,8 +32,8 @@ def load_tinygiant_lib(lib_path=None):
 
     lib = ctypes.CDLL(str(lib_path))
 
-    def reg(fn, args):
-        fn.restype = None
+    def reg(fn, args, restype=None):
+        fn.restype = restype
         fn.argtypes = args
 
     reg(lib.tg_expert_forward, [VP, VP, VP, CF, CI, CI])
@@ -50,14 +50,16 @@ def load_tinygiant_lib(lib_path=None):
          VP, VP, CI, CI,
          VP, VP,
          VP, VP,
-         CI, CI, CI, CI, CI])
+         CI, CI, CI, CI, CI],
+        restype=CI)
     reg(lib.tg_attention_decode_q4,
         [VP, VP, VP, VP,
          VP, VP,
          VP, VP, CI, CI,
          VP, VP,
          VP, VP,
-         CI, CI, CI, CI, CI])
+         CI, CI, CI, CI, CI],
+        restype=CI)
     reg(lib.tg_prefetch, [VP, ctypes.c_size_t])
     reg(lib.tg_prefetch_batch, [VP, VP, CI])
     lib.tg_mlock.restype = ctypes.c_int
@@ -71,7 +73,8 @@ def load_tinygiant_lib(lib_path=None):
          VP, CI,
          VP,
          CI, CI,
-         CI, CI, CI, CI])
+         CI, CI, CI, CI],
+        restype=CI)
 
 
     # Metal attention (Slice A) — present on Darwin builds; stub elsewhere.

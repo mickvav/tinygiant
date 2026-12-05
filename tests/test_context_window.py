@@ -199,5 +199,197 @@ class TestModelContextDynamicAllocation(unittest.TestCase):
             self.assertIn("exceeds model supported context length", str(ctx.exception))
 
 
+class TestEngineAndCliContextEnforcement(unittest.TestCase):
+    """Fast unit tests for C library, NWSEngine, and CLI context limits."""
+
+    def _make_stub_engine(self, max_context=16):
+        from tinygiant.engine import NWSEngine
+
+        eng = NWSEngine.__new__(NWSEngine)
+        eng.max_context = max_context
+        eng.kv_max = max_context
+        eng.kv_len = 0
+        eng.is_q4 = False
+        eng.tg_lib = None
+        eng.use_metal_attn = False
+        eng.metal_ctx = None
+        eng.attn_q4 = False
+        eng.calls = []
+
+        def fake_forward(token_id, pos):
+            if pos < 0 or pos >= eng.max_context:
+                raise ValueError(f"Position {pos} out of bounds")
+            eng.calls.append((token_id, pos))
+            eng.kv_len = pos + 1
+            logits = [0.0] * 8
+            logits[1] = 1.0
+            import numpy as np
+            return np.array(logits, dtype=np.float32)
+
+        eng.forward_one_token = fake_forward
+        eng.reset_kv = lambda: setattr(eng, "kv_len", 0)
+        return eng
+
+    def test_c_attention_fails_closed_past_window(self):
+        import numpy as np
+        from tinygiant._lib import load_tinygiant_lib
+
+        lib = load_tinygiant_lib()
+        if lib is None:
+            self.skipTest("libtinygiant shared library not built")
+
+        embed_dim, n_heads, n_kv_heads, head_dim, kv_max = 256, 32, 1, 8, 4
+        q_dim = n_heads * head_dim
+        kv_dim = n_kv_heads * head_dim
+
+        wq = np.full((q_dim, embed_dim), 0.01, dtype=np.float32)
+        wk = np.full((kv_dim, embed_dim), 0.01, dtype=np.float32)
+        wv = np.full((kv_dim, embed_dim), 0.01, dtype=np.float32)
+        wo = np.full((embed_dim, q_dim), 0.01, dtype=np.float32)
+        q_norm = np.ones(head_dim, dtype=np.float32)
+        k_norm = np.ones(head_dim, dtype=np.float32)
+        kv_k = np.zeros((n_kv_heads, kv_max, head_dim), dtype=np.float32)
+        kv_v = np.zeros((n_kv_heads, kv_max, head_dim), dtype=np.float32)
+        rope_cos = np.ones((kv_max, head_dim // 2), dtype=np.float32)
+        rope_sin = np.zeros((kv_max, head_dim // 2), dtype=np.float32)
+        inp = np.full(embed_dim, 0.05, dtype=np.float32)
+        out = np.full(embed_dim, -55.0, dtype=np.float32)
+
+        # In-window succeeds
+        rc = lib.tg_attention_decode(
+            wq.ctypes.data, wk.ctypes.data, wv.ctypes.data, wo.ctypes.data,
+            q_norm.ctypes.data, k_norm.ctypes.data,
+            kv_k.ctypes.data, kv_v.ctypes.data, kv_max - 1, kv_max,
+            rope_cos.ctypes.data, rope_sin.ctypes.data,
+            inp.ctypes.data, out.ctypes.data,
+            embed_dim, n_heads, n_kv_heads, head_dim, kv_max - 1,
+        )
+        self.assertEqual(rc, 0)
+
+        # Past kv_max fails closed without mutating output
+        out[:] = -55.0
+        rc = lib.tg_attention_decode(
+            wq.ctypes.data, wk.ctypes.data, wv.ctypes.data, wo.ctypes.data,
+            q_norm.ctypes.data, k_norm.ctypes.data,
+            kv_k.ctypes.data, kv_v.ctypes.data, kv_max, kv_max,
+            rope_cos.ctypes.data, rope_sin.ctypes.data,
+            inp.ctypes.data, out.ctypes.data,
+            embed_dim, n_heads, n_kv_heads, head_dim, kv_max,
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(np.all(out == -55.0))
+
+        # Q4 twin: past kv_max also fails closed without mutating output
+        wq_q4 = np.zeros(q_dim * (embed_dim // 256) * 144, dtype=np.uint8)
+        wk_q4 = np.zeros(kv_dim * (embed_dim // 256) * 144, dtype=np.uint8)
+        wv_f16 = np.zeros((kv_dim, embed_dim), dtype=np.float16)
+        wo_q4 = np.zeros(embed_dim * (q_dim // 256) * 144, dtype=np.uint8)
+
+        out[:] = -66.0
+        rc = lib.tg_attention_decode_q4(
+            wq_q4.ctypes.data, wk_q4.ctypes.data, wv_f16.ctypes.data, wo_q4.ctypes.data,
+            q_norm.ctypes.data, k_norm.ctypes.data,
+            kv_k.ctypes.data, kv_v.ctypes.data, kv_max, kv_max,
+            rope_cos.ctypes.data, rope_sin.ctypes.data,
+            inp.ctypes.data, out.ctypes.data,
+            embed_dim, n_heads, n_kv_heads, head_dim, kv_max,
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(np.all(out == -66.0))
+
+    def test_generate_and_stream_enforce_window_eagerly(self):
+        eng = self._make_stub_engine(max_context=10)
+
+        # Prompt + n_tokens > max_context fails before any forward_one_token call
+        with self.assertRaises(ValueError):
+            eng.generate([1, 2, 3, 4], n_tokens=7)
+        self.assertEqual(eng.calls, [])
+
+        # generate_stream fails eagerly at call time (before iteration)
+        with self.assertRaises(ValueError):
+            eng.generate_stream([1, 2, 3, 4], n_tokens=7)
+        self.assertEqual(eng.calls, [])
+
+        # Empty prompt or negative n_tokens rejected
+        with self.assertRaises(ValueError):
+            eng.generate([], n_tokens=1)
+        with self.assertRaises(ValueError):
+            eng.generate_stream([1], n_tokens=-1)
+
+        # Exact window budget succeeds
+        toks = list(eng.generate_stream([1, 2, 3, 4], n_tokens=6, temperature=0.0))
+        self.assertEqual(len(toks), 6)
+        self.assertEqual([pos for _, pos in eng.calls], list(range(9)))
+
+    def test_calibrate_and_forward_one_token_bounds(self):
+        from tinygiant.engine import NWSEngine
+        import numpy as np
+
+        eng = self._make_stub_engine(max_context=8)
+        with self.assertRaises(ValueError):
+            eng.calibrate([1, 2, 3, 4], n_tokens=5)
+        self.assertEqual(eng.calls, [])
+
+        # Real forward_one_token bounds check
+        real_eng = NWSEngine.__new__(NWSEngine)
+        real_eng.max_context = 4
+        real_eng.kv_max = 4
+        real_eng.token_embd = np.zeros((10, 4), dtype=np.float32)
+        with self.assertRaises(ValueError):
+            real_eng.forward_one_token(0, -1)
+        with self.assertRaises(ValueError):
+            real_eng.forward_one_token(0, 4)
+
+    def test_cli_enforces_context_limit_before_engine_init(self):
+        import io
+        import tempfile
+        from unittest import mock
+        import tinygiant.cli as cli_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_dir = Path(tmpdir)
+            (cache_dir / "index.json").write_text(
+                json.dumps({"layers": {str(i): {} for i in range(48)}})
+            )
+
+            argv = [
+                "tinygiant",
+                "--model", "dummy.gguf",
+                "--cache", str(cache_dir),
+                "--tokens", "10",
+                "--calibrate", "0",
+                "--max-context", "16",
+            ]
+            # 10 prompt tokens + 10 generated > 16 max_context
+            with mock.patch("sys.argv", argv), \
+                 mock.patch.object(cli_mod, "_tokenize", return_value=([1] * 10, None)), \
+                 mock.patch("tinygiant.engine.NWSEngine") as mock_engine, \
+                 mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                with self.assertRaises(SystemExit) as cm:
+                    cli_mod.cmd_generate()
+                self.assertEqual(cm.exception.code, 1)
+                self.assertIn("context window is 16", err.getvalue())
+                mock_engine.assert_not_called()
+
+            # Calibration exceeding max_context also rejected before engine init
+            argv_cal = [
+                "tinygiant",
+                "--model", "dummy.gguf",
+                "--cache", str(cache_dir),
+                "--tokens", "2",
+                "--calibrate", "10",
+                "--max-context", "16",
+            ]
+            with mock.patch("sys.argv", argv_cal), \
+                 mock.patch.object(cli_mod, "_tokenize", return_value=([1] * 10, None)), \
+                 mock.patch("tinygiant.engine.NWSEngine") as mock_engine, \
+                 mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                with self.assertRaises(SystemExit) as cm:
+                    cli_mod.cmd_generate()
+                self.assertEqual(cm.exception.code, 1)
+                self.assertIn("Calibration requires 20 tokens", err.getvalue())
+                mock_engine.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

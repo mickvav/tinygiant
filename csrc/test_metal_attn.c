@@ -10,7 +10,7 @@
 #include "metal_attn.h"
 
 /* Pull CPU reference from the library object via dynamic link — declare. */
-void tg_attention_decode(
+int tg_attention_decode(
     const float *wq, const float *wk, const float *wv, const float *wo,
     const float *q_norm_w, const float *k_norm_w,
     float *kv_k, float *kv_v, int kv_len, int kv_max,
@@ -123,11 +123,14 @@ int main(void) {
         memset(out_cpu, 0, (size_t)embed * sizeof(float));
         memset(out_metal, 0, (size_t)embed * sizeof(float));
 
-        tg_attention_decode(wq, wk, wv, wo, q_norm, k_norm,
-                            kv_k, kv_v, pos, kv_max,
-                            rope_cos, rope_sin,
-                            input, out_cpu,
-                            embed, n_heads, n_kv, hd, pos);
+        if (tg_attention_decode(wq, wk, wv, wo, q_norm, k_norm,
+                                kv_k, kv_v, pos, kv_max,
+                                rope_cos, rope_sin,
+                                input, out_cpu,
+                                embed, n_heads, n_kv, hd, pos) != 0) {
+            fprintf(stderr, "FAIL: cpu decode pos=%d\n", pos);
+            return 1;
+        }
 
         if (tg_metal_attention_decode(mctx, 0, input, out_metal, pos) != 0) {
             fprintf(stderr, "FAIL: metal decode pos=%d (%s)\n", pos,

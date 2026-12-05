@@ -680,26 +680,43 @@ static void apply_rope_inplace(float *x, int n_heads, int head_dim,
     }
 }
 
-/* ═══ GQA Attention Decode Step ═══ */
+/* ═══ GQA Attention Decode Helpers ═══ */
 
-void tg_attention_decode(
-    const float *wq, const float *wk, const float *wv, const float *wo,
+static int validate_attn_args(
+    const void *wq, const void *wk, const void *wv, const void *wo,
+    const float *q_norm_w, const float *k_norm_w,
+    const float *kv_k, const float *kv_v, int kv_len, int kv_max,
+    const float *rope_cos, const float *rope_sin,
+    const float *input, const float *output,
+    int embed_dim, int n_heads, int n_kv_heads, int head_dim, int pos)
+{
+    if (!wq || !wk || !wv || !wo || !q_norm_w || !k_norm_w ||
+        !kv_k || !kv_v || !rope_cos || !rope_sin || !input || !output)
+        return -1;
+    if (embed_dim <= 0 || n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 ||
+        (head_dim % 2) != 0 || (n_heads % n_kv_heads) != 0)
+        return -2;
+    /* Check KV and RoPE bounds before projections/RoPE so out-of-window calls
+     * fail closed without reading past rope_cos/rope_sin or attending over
+     * stale KV. Mirrors Metal's negative error codes. */
+    if (kv_max <= 0 || kv_len < 0 || kv_len >= kv_max)
+        return -5;
+    if (pos < 0 || pos >= kv_max)
+        return -4;
+    return 0;
+}
+
+static int gqa_attention_core(
+    const float *q, const float *k, const float *v,
     const float *q_norm_w, const float *k_norm_w,
     float *kv_k, float *kv_v, int kv_len, int kv_max,
     const float *rope_cos, const float *rope_sin,
-    const float *input, float *output,
-    int embed_dim, int n_heads, int n_kv_heads, int head_dim, int pos)
+    float *attn_out,
+    int n_heads, int n_kv_heads, int head_dim, int pos)
 {
     int q_dim = n_heads * head_dim;
     int kv_dim = n_kv_heads * head_dim;
     int gqa_ratio = n_heads / n_kv_heads;
-
-    float q[q_dim], k[kv_dim], v[kv_dim];
-
-    /* Q/K/V projections */
-    tg_f32_matvec(wq, input, q, q_dim, embed_dim);
-    tg_f32_matvec(wk, input, k, kv_dim, embed_dim);
-    tg_f32_matvec(wv, input, v, kv_dim, embed_dim);
 
     /* QK norms */
     float q_normed[q_dim], k_normed[kv_dim];
@@ -712,28 +729,22 @@ void tg_attention_decode(
     apply_rope_inplace(q_normed, n_heads, head_dim, rope_cos, rope_sin, pos);
     apply_rope_inplace(k_normed, n_kv_heads, head_dim, rope_cos, rope_sin, pos);
 
-    /* Append to KV cache: kv_k/kv_v are [n_kv_heads, kv_max, head_dim].
-     * Guard: if context has grown past kv_max (should not happen when the
-     * Python layer enforces the limit) treat as a no-op write so we at
-     * least don't corrupt heap memory. */
-    if (kv_len < kv_max) {
-        for (int h = 0; h < n_kv_heads; h++) {
-            memcpy(kv_k + ((size_t)h * kv_max + kv_len) * head_dim,
-                   k_normed + h * head_dim, head_dim * sizeof(float));
-            memcpy(kv_v + ((size_t)h * kv_max + kv_len) * head_dim,
-                   v + h * head_dim, head_dim * sizeof(float));
-        }
+    /* Append to KV cache: kv_k/kv_v are [n_kv_heads, kv_max, head_dim] */
+    for (int h = 0; h < n_kv_heads; h++) {
+        memcpy(kv_k + ((size_t)h * kv_max + kv_len) * head_dim,
+               k_normed + h * head_dim, head_dim * sizeof(float));
+        memcpy(kv_v + ((size_t)h * kv_max + kv_len) * head_dim,
+               v + h * head_dim, head_dim * sizeof(float));
     }
 
     /* GQA attention.
      * scores[] grows with sequence length — heap-allocate to avoid blowing
      * the stack at long contexts (VLA of 20 000 floats × 32 heads × 48 layers
      * would overflow the default 8 MB thread stack). */
-    float attn_out[q_dim];
-    int seq_len = (kv_len < kv_max) ? kv_len + 1 : kv_max;
+    int seq_len = kv_len + 1;
     float inv_sqrt = 1.f / sqrtf((float)head_dim);
     float *scores = (float *)malloc((size_t)seq_len * sizeof(float));
-    if (!scores) return; /* OOM: skip layer rather than crash */
+    if (!scores) return -3;
 
     for (int h = 0; h < n_heads; h++) {
         int kv_h = h / gqa_ratio;
@@ -744,7 +755,7 @@ void tg_attention_decode(
         /* Compute attention scores */
         float max_score = -1e30f;
         for (int t = 0; t < seq_len; t++) {
-            const float *kt = k_cache + t * head_dim;
+            const float *kt = k_cache + (size_t)t * head_dim;
             float dot = tg_dot_f32(q_h, kt, head_dim);
             scores[t] = dot * inv_sqrt;
             if (scores[t] > max_score) max_score = scores[t];
@@ -763,19 +774,54 @@ void tg_attention_decode(
         memset(out_h, 0, head_dim * sizeof(float));
         for (int t = 0; t < seq_len; t++) {
             float w = scores[t] * inv_sum;
-            const float *vt = v_cache + t * head_dim;
+            const float *vt = v_cache + (size_t)t * head_dim;
             tg_accumulate_scaled_f32(out_h, vt, w, head_dim);
         }
     }
     free(scores);
+    return 0;
+}
+
+/* ═══ GQA Attention Decode Step ═══ */
+
+int tg_attention_decode(
+    const float *wq, const float *wk, const float *wv, const float *wo,
+    const float *q_norm_w, const float *k_norm_w,
+    float *kv_k, float *kv_v, int kv_len, int kv_max,
+    const float *rope_cos, const float *rope_sin,
+    const float *input, float *output,
+    int embed_dim, int n_heads, int n_kv_heads, int head_dim, int pos)
+{
+    int rc = validate_attn_args(wq, wk, wv, wo, q_norm_w, k_norm_w,
+                                kv_k, kv_v, kv_len, kv_max,
+                                rope_cos, rope_sin, input, output,
+                                embed_dim, n_heads, n_kv_heads, head_dim, pos);
+    if (rc != 0) return rc;
+
+    int q_dim = n_heads * head_dim;
+    int kv_dim = n_kv_heads * head_dim;
+
+    float q[q_dim], k[kv_dim], v[kv_dim], attn_out[q_dim];
+
+    /* Q/K/V projections */
+    tg_f32_matvec(wq, input, q, q_dim, embed_dim);
+    tg_f32_matvec(wk, input, k, kv_dim, embed_dim);
+    tg_f32_matvec(wv, input, v, kv_dim, embed_dim);
+
+    rc = gqa_attention_core(q, k, v, q_norm_w, k_norm_w,
+                            kv_k, kv_v, kv_len, kv_max,
+                            rope_cos, rope_sin, attn_out,
+                            n_heads, n_kv_heads, head_dim, pos);
+    if (rc != 0) return rc;
 
     /* Output projection */
     tg_f32_matvec(wo, attn_out, output, embed_dim, q_dim);
+    return 0;
 }
 
 /* ═══ GQA Attention Decode Step (Q4_K weights) ═══ */
 
-void tg_attention_decode_q4(
+int tg_attention_decode_q4(
     const uint8_t *wq_q4, const uint8_t *wk_q4,
     const uint16_t *wv_f16, const uint8_t *wo_q4,
     const float *q_norm_w, const float *k_norm_w,
@@ -784,11 +830,16 @@ void tg_attention_decode_q4(
     const float *input, float *output,
     int embed_dim, int n_heads, int n_kv_heads, int head_dim, int pos)
 {
+    int rc = validate_attn_args(wq_q4, wk_q4, wv_f16, wo_q4, q_norm_w, k_norm_w,
+                                kv_k, kv_v, kv_len, kv_max,
+                                rope_cos, rope_sin, input, output,
+                                embed_dim, n_heads, n_kv_heads, head_dim, pos);
+    if (rc != 0) return rc;
+
     int q_dim = n_heads * head_dim;
     int kv_dim = n_kv_heads * head_dim;
-    int gqa_ratio = n_heads / n_kv_heads;
 
-    float q[q_dim], k[kv_dim], v[kv_dim];
+    float q[q_dim], k[kv_dim], v[kv_dim], attn_out[q_dim];
 
     /* Q/K projections via fused Q4×Q8 kernel */
     matmul_q4k(wq_q4, input, q, q_dim, embed_dim);
@@ -797,68 +848,15 @@ void tg_attention_decode_q4(
     /* V projection via f16 matvec */
     matvec_f16(wv_f16, input, v, kv_dim, embed_dim);
 
-    /* QK norms */
-    float q_normed[q_dim], k_normed[kv_dim];
-    for (int h = 0; h < n_heads; h++)
-        tg_rms_norm(q + h * head_dim, q_norm_w, q_normed + h * head_dim, head_dim, 1e-6f);
-    for (int h = 0; h < n_kv_heads; h++)
-        tg_rms_norm(k + h * head_dim, k_norm_w, k_normed + h * head_dim, head_dim, 1e-6f);
-
-    /* RoPE */
-    apply_rope_inplace(q_normed, n_heads, head_dim, rope_cos, rope_sin, pos);
-    apply_rope_inplace(k_normed, n_kv_heads, head_dim, rope_cos, rope_sin, pos);
-
-    /* Append to KV cache */
-    if (kv_len < kv_max) {
-        for (int h = 0; h < n_kv_heads; h++) {
-            memcpy(kv_k + ((size_t)h * kv_max + kv_len) * head_dim,
-                   k_normed + h * head_dim, head_dim * sizeof(float));
-            memcpy(kv_v + ((size_t)h * kv_max + kv_len) * head_dim,
-                   v + h * head_dim, head_dim * sizeof(float));
-        }
-    }
-
-    /* GQA attention — heap-allocate scores to avoid VLA stack overflow at
-     * long contexts. */
-    float attn_out[q_dim];
-    int seq_len = (kv_len < kv_max) ? kv_len + 1 : kv_max;
-    float inv_sqrt = 1.f / sqrtf((float)head_dim);
-    float *scores = (float *)malloc((size_t)seq_len * sizeof(float));
-    if (!scores) return;
-
-    for (int h = 0; h < n_heads; h++) {
-        int kv_h = h / gqa_ratio;
-        const float *q_h = q_normed + h * head_dim;
-        const float *k_cache = kv_k + (size_t)kv_h * kv_max * head_dim;
-        const float *v_cache = kv_v + (size_t)kv_h * kv_max * head_dim;
-
-        float max_score = -1e30f;
-        for (int t = 0; t < seq_len; t++) {
-            const float *kt = k_cache + t * head_dim;
-            float dot = tg_dot_f32(q_h, kt, head_dim);
-            scores[t] = dot * inv_sqrt;
-            if (scores[t] > max_score) max_score = scores[t];
-        }
-
-        float sum_exp = 0;
-        for (int t = 0; t < seq_len; t++) {
-            scores[t] = expf(scores[t] - max_score);
-            sum_exp += scores[t];
-        }
-        float inv_sum = 1.f / sum_exp;
-
-        float *out_h = attn_out + h * head_dim;
-        memset(out_h, 0, head_dim * sizeof(float));
-        for (int t = 0; t < seq_len; t++) {
-            float w = scores[t] * inv_sum;
-            const float *vt = v_cache + t * head_dim;
-            tg_accumulate_scaled_f32(out_h, vt, w, head_dim);
-        }
-    }
-    free(scores);
+    rc = gqa_attention_core(q, k, v, q_norm_w, k_norm_w,
+                            kv_k, kv_v, kv_len, kv_max,
+                            rope_cos, rope_sin, attn_out,
+                            n_heads, n_kv_heads, head_dim, pos);
+    if (rc != 0) return rc;
 
     /* Output projection via fused Q4×Q8 */
     matmul_q4k(wo_q4, attn_out, output, embed_dim, q_dim);
+    return 0;
 }
 
 /* ═══ Expert forward pass (original, all-Q4_K) ═══ */
@@ -970,7 +968,7 @@ void tg_moe_forward(const uint8_t **expert_ptrs, const float *weights,
  * Routing is done in Python (to manage expert cache lookups).
  * This function takes pre-loaded expert pointers and weights.
  */
-void tg_transformer_layer(
+int tg_transformer_layer(
     /* Attention weights (f32) */
     const float *wq, const float *wk, const float *wv, const float *wo,
     const float *attn_norm_w, const float *q_norm_w, const float *k_norm_w,
@@ -987,16 +985,19 @@ void tg_transformer_layer(
     int embed_dim, int inter_dim,
     int n_heads, int n_kv_heads, int head_dim, int pos)
 {
+    if (!x || !attn_norm_w || !ffn_norm_w) return -1;
+    if (embed_dim <= 0) return -2;
     float normed[embed_dim];
 
     /* Attention block */
     tg_rms_norm(x, attn_norm_w, normed, embed_dim, 1e-6f);
     float attn_out[embed_dim];
-    tg_attention_decode(wq, wk, wv, wo, q_norm_w, k_norm_w,
-                        kv_k, kv_v, kv_len, kv_max,
-                        rope_cos, rope_sin,
-                        normed, attn_out,
-                        embed_dim, n_heads, n_kv_heads, head_dim, pos);
+    int rc = tg_attention_decode(wq, wk, wv, wo, q_norm_w, k_norm_w,
+                                 kv_k, kv_v, kv_len, kv_max,
+                                 rope_cos, rope_sin,
+                                 normed, attn_out,
+                                 embed_dim, n_heads, n_kv_heads, head_dim, pos);
+    if (rc != 0) return rc;
     for (int i = 0; i < embed_dim; i++) x[i] += attn_out[i];
 
     /* MoE block */
@@ -1010,6 +1011,7 @@ void tg_transformer_layer(
                                 embed_dim, inter_dim);
     }
     for (int i = 0; i < embed_dim; i++) x[i] += moe_out[i];
+    return 0;
 }
 
 /* ═══ Verification: scalar Q4_K dot product ═══ */

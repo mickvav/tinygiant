@@ -261,7 +261,22 @@ class NWSEngine:
                 "v": np.zeros((N_KV_HEADS, 0, HEAD_DIM), dtype=np.float32),
             }
 
+    def _validate_context_budget(self, prompt_tokens, n_tokens, *, label="n_tokens"):
+        """Fail closed if prompt + requested tokens exceeds the engine window."""
+        if not prompt_tokens:
+            raise ValueError("prompt_tokens must not be empty")
+        if n_tokens < 0:
+            raise ValueError(f"{label} must be >= 0, got {n_tokens}")
+        total_needed = len(prompt_tokens) + n_tokens
+        if total_needed > self.max_context:
+            raise ValueError(
+                f"Request requires {total_needed} tokens "
+                f"({len(prompt_tokens)} prompt + {n_tokens} {label}) "
+                f"which exceeds the engine context window of {self.max_context}."
+            )
+
     def calibrate(self, prompt_tokens, n_tokens=10):
+        self._validate_context_budget(prompt_tokens, n_tokens, label="calibrate_tokens")
         for i, tok in enumerate(prompt_tokens):
             logits = self.forward_one_token(tok, i)
         next_token = int(np.argmax(logits))
@@ -451,13 +466,50 @@ class NWSEngine:
         return count
 
     def forward_one_token(self, token_id, pos):
+        if pos < 0 or pos >= self.max_context:
+            raise ValueError(
+                f"Position {pos} is out of bounds for context window "
+                f"{self.max_context} (valid range: 0..{self.max_context - 1})."
+            )
         x = np.ascontiguousarray(self.token_embd[token_id].copy(), dtype=np.float32)
         if self.is_q4 and self.tg_lib:
             return self._forward_c(x, pos)
         else:
             return self._forward_numpy(x, pos)
 
+    def _call_cpu_attention(self, aw, q_norm_w, k_norm_w, layer_idx, normed, attn_out, pos):
+        lib = self.tg_lib
+        if self.attn_q4:
+            rc = lib.tg_attention_decode_q4(
+                aw["q"].ctypes.data, aw["k"].ctypes.data,
+                aw["v"].ctypes.data, aw["o"].ctypes.data,
+                q_norm_w.ctypes.data, k_norm_w.ctypes.data,
+                self.kv_k[layer_idx].ctypes.data, self.kv_v[layer_idx].ctypes.data,
+                pos, self.kv_max,
+                self.rope_cos.ctypes.data, self.rope_sin.ctypes.data,
+                normed.ctypes.data, attn_out.ctypes.data,
+                EMBED_DIM, N_HEADS, N_KV_HEADS, HEAD_DIM, pos)
+        else:
+            rc = lib.tg_attention_decode(
+                aw["q"].ctypes.data, aw["k"].ctypes.data,
+                aw["v"].ctypes.data, aw["o"].ctypes.data,
+                q_norm_w.ctypes.data, k_norm_w.ctypes.data,
+                self.kv_k[layer_idx].ctypes.data, self.kv_v[layer_idx].ctypes.data,
+                pos, self.kv_max,
+                self.rope_cos.ctypes.data, self.rope_sin.ctypes.data,
+                normed.ctypes.data, attn_out.ctypes.data,
+                EMBED_DIM, N_HEADS, N_KV_HEADS, HEAD_DIM, pos)
+        if rc != 0:
+            raise RuntimeError(
+                f"C attention decode failed (rc={rc}) at layer={layer_idx}, "
+                f"pos={pos}, kv_max={self.kv_max}"
+            )
+
     def _forward_c(self, x, pos):
+        if pos < 0 or pos >= self.kv_max:
+            raise ValueError(
+                f"Position {pos} is out of bounds for kv_max={self.kv_max}."
+            )
         lib = self.tg_lib
         ec = self.expert_cache
 
@@ -483,46 +535,9 @@ class NWSEngine:
                         raise RuntimeError(
                             "Metal attn failed after host weights were migrated; "
                             "restart with --profile cpu-only")
-                    if self.attn_q4:
-                        lib.tg_attention_decode_q4(
-                            aw["q"].ctypes.data, aw["k"].ctypes.data,
-                            aw["v"].ctypes.data, aw["o"].ctypes.data,
-                            q_norm_w.ctypes.data, k_norm_w.ctypes.data,
-                            self.kv_k[i].ctypes.data, self.kv_v[i].ctypes.data,
-                            pos, self.kv_max,
-                            self.rope_cos.ctypes.data, self.rope_sin.ctypes.data,
-                            normed.ctypes.data, attn_out.ctypes.data,
-                            EMBED_DIM, N_HEADS, N_KV_HEADS, HEAD_DIM, pos)
-                    else:
-                        lib.tg_attention_decode(
-                            aw["q"].ctypes.data, aw["k"].ctypes.data,
-                            aw["v"].ctypes.data, aw["o"].ctypes.data,
-                            q_norm_w.ctypes.data, k_norm_w.ctypes.data,
-                            self.kv_k[i].ctypes.data, self.kv_v[i].ctypes.data,
-                            pos, self.kv_max,
-                            self.rope_cos.ctypes.data, self.rope_sin.ctypes.data,
-                            normed.ctypes.data, attn_out.ctypes.data,
-                            EMBED_DIM, N_HEADS, N_KV_HEADS, HEAD_DIM, pos)
-            elif self.attn_q4:
-                lib.tg_attention_decode_q4(
-                    aw["q"].ctypes.data, aw["k"].ctypes.data,
-                    aw["v"].ctypes.data, aw["o"].ctypes.data,
-                    q_norm_w.ctypes.data, k_norm_w.ctypes.data,
-                    self.kv_k[i].ctypes.data, self.kv_v[i].ctypes.data,
-                    pos, self.kv_max,
-                    self.rope_cos.ctypes.data, self.rope_sin.ctypes.data,
-                    normed.ctypes.data, attn_out.ctypes.data,
-                    EMBED_DIM, N_HEADS, N_KV_HEADS, HEAD_DIM, pos)
+                    self._call_cpu_attention(aw, q_norm_w, k_norm_w, i, normed, attn_out, pos)
             else:
-                lib.tg_attention_decode(
-                    aw["q"].ctypes.data, aw["k"].ctypes.data,
-                    aw["v"].ctypes.data, aw["o"].ctypes.data,
-                    q_norm_w.ctypes.data, k_norm_w.ctypes.data,
-                    self.kv_k[i].ctypes.data, self.kv_v[i].ctypes.data,
-                    pos, self.kv_max,
-                    self.rope_cos.ctypes.data, self.rope_sin.ctypes.data,
-                    normed.ctypes.data, attn_out.ctypes.data,
-                    EMBED_DIM, N_HEADS, N_KV_HEADS, HEAD_DIM, pos)
+                self._call_cpu_attention(aw, q_norm_w, k_norm_w, i, normed, attn_out, pos)
             x += attn_out
 
             lib.tg_rms_norm(x.ctypes.data, self.ffn_norms[i].ctypes.data,
@@ -565,6 +580,11 @@ class NWSEngine:
         return logits
 
     def _forward_numpy(self, x, pos):
+        if pos < 0 or pos >= self.max_context:
+            raise ValueError(
+                f"Position {pos} is out of bounds for context window "
+                f"{self.max_context} (valid range: 0..{self.max_context - 1})."
+            )
         for i in range(N_LAYERS):
             aw = self.attn_weights[i]
 
@@ -614,6 +634,7 @@ class NWSEngine:
         return self.output_weight @ x
 
     def generate(self, prompt_tokens, n_tokens=10, temperature=0.7, top_p=0.9):
+        self._validate_context_budget(prompt_tokens, n_tokens, label="n_tokens")
         print(f"\nGenerating {n_tokens} tokens from {len(prompt_tokens)}-token prompt")
         print("-" * 60)
 
@@ -676,6 +697,12 @@ class NWSEngine:
 
     def generate_stream(self, prompt_tokens, n_tokens=128, temperature=0.7, top_p=0.9):
         """Generate tokens one at a time, yielding each as it's produced."""
+        self._validate_context_budget(prompt_tokens, n_tokens, label="n_tokens")
+        return self._generate_stream_impl(
+            prompt_tokens, n_tokens=n_tokens, temperature=temperature, top_p=top_p
+        )
+
+    def _generate_stream_impl(self, prompt_tokens, n_tokens=128, temperature=0.7, top_p=0.9):
         # Prefill
         for i, tok in enumerate(prompt_tokens):
             if i < len(prompt_tokens) - 1:
