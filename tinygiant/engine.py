@@ -3,6 +3,7 @@ import json
 import os
 import time
 from pathlib import Path
+from typing import Optional, Tuple
 
 import numpy as np
 from gguf import GGUFReader
@@ -15,6 +16,94 @@ from ._constants import (
 from ._lib import load_tinygiant_lib
 from ._math import apply_rope, build_rope_cache, rms_norm
 from .cache import ExpertCache
+from .probe import probe_ram_gib
+
+
+KV_WARN_RAM_FRACTION = 0.25
+KV_CAP_RAM_FRACTION = 0.50
+
+MAX_CONTEXT_HELP = (
+    "Maximum context window in tokens (prompt + completion, default: 4096). "
+    "Host KV cache uses 2 * n_layers * n_kv_heads * head_dim * 4 B/token "
+    "(192 KiB/token for Qwen3-30B-A3B: ~768 MiB per 4096 tokens, "
+    "1.5 GiB at 8192, ~48 GiB at 262144). Capped at 50%% of detected RAM "
+    "unless --allow-large-context is passed; must not exceed the model's native limit."
+)
+
+ALLOW_LARGE_CONTEXT_HELP = (
+    "Allow --max-context values whose host KV cache exceeds 50%% of detected RAM "
+    "(risks swapping or OOM)."
+)
+
+
+def add_context_args(parser) -> None:
+    """Register shared --max-context and --allow-large-context CLI flags."""
+    parser.add_argument("--max-context", type=int, default=4096, help=MAX_CONTEXT_HELP)
+    parser.add_argument(
+        "--allow-large-context",
+        action="store_true",
+        default=False,
+        help=ALLOW_LARGE_CONTEXT_HELP,
+    )
+
+
+def estimate_kv_cache_bytes(
+    max_context: int,
+    n_layers: int = N_LAYERS,
+    n_kv_heads: int = N_KV_HEADS,
+    head_dim: int = HEAD_DIM,
+    dtype_bytes: int = 4,
+) -> int:
+    """Return host KV cache size in bytes for max_context tokens."""
+    return 2 * n_layers * n_kv_heads * head_dim * dtype_bytes * max_context
+
+
+def check_kv_ram_budget(
+    max_context: int,
+    *,
+    ram_gib: Optional[float] = None,
+    allow_large_context: bool = False,
+    warn: bool = True,
+    n_layers: int = N_LAYERS,
+    n_kv_heads: int = N_KV_HEADS,
+    head_dim: int = HEAD_DIM,
+) -> Tuple[float, Optional[str]]:
+    """Validate host KV cache allocation against physical RAM.
+
+    Returns (kv_gib, warning_message_or_none). Raises ValueError when the
+    estimated host KV cache exceeds 50% of detected RAM unless
+    allow_large_context is True.
+    """
+    kv_bytes = estimate_kv_cache_bytes(
+        max_context, n_layers=n_layers, n_kv_heads=n_kv_heads, head_dim=head_dim
+    )
+    kv_gib = kv_bytes / (1024 ** 3)
+    kv_mib = kv_bytes / (1024 ** 2)
+    detected_ram = probe_ram_gib() if ram_gib is None else float(ram_gib)
+
+    if detected_ram > 0:
+        cap_gib = detected_ram * KV_CAP_RAM_FRACTION
+        if kv_gib > cap_gib and not allow_large_context:
+            raise ValueError(
+                f"max_context={max_context} requires {kv_gib:.2f} GiB ({kv_mib:.0f} MiB) "
+                f"for host KV cache (2 * {n_layers} * {n_kv_heads} * {head_dim} * 4 B/token), "
+                f"which exceeds the safe budget of {cap_gib:.2f} GiB "
+                f"(50% of {detected_ram:.1f} GiB detected RAM; model weights and pinned "
+                f"experts also require RAM). Reduce --max-context or pass "
+                f"--allow-large-context to override."
+            )
+        if warn and kv_gib > detected_ram * KV_WARN_RAM_FRACTION:
+            return kv_gib, (
+                f"Host KV cache for max_context={max_context} will allocate "
+                f"{kv_gib:.2f} GiB ({kv_mib:.0f} MiB) out of {detected_ram:.1f} GiB "
+                f"detected RAM."
+            )
+    elif warn and kv_gib >= 2.0:
+        return kv_gib, (
+            f"Host KV cache for max_context={max_context} will allocate "
+            f"{kv_gib:.2f} GiB ({kv_mib:.0f} MiB) (system RAM unknown)."
+        )
+    return kv_gib, None
 
 
 def _dequant(tensor):
@@ -87,7 +176,7 @@ def _scale_pins(pins, total_budget, n_layers):
 class NWSEngine:
 
     def __init__(self, model_path, cache_dir, lib_path=None, profile="cpu-only",
-                 max_context: int = 4096):
+                 max_context: int = 4096, allow_large_context: bool = False):
         print("TinyGiant Inference Engine")
         print("=" * 60)
 
@@ -129,8 +218,13 @@ class NWSEngine:
                 f"{self.model_max_context}"
             )
         self.max_context = max_context if max_context is not None else (self.model_max_context or 4096)
+        kv_gib, kv_warning = check_kv_ram_budget(
+            self.max_context, allow_large_context=allow_large_context
+        )
         native_info = f" (model native limit: {self.model_max_context})" if self.model_max_context else ""
-        print(f"Context window: {self.max_context} tokens{native_info}")
+        print(f"Context window: {self.max_context} tokens (~{kv_gib * 1024:.0f} MiB host KV){native_info}")
+        if kv_warning:
+            print(f"  WARNING: {kv_warning}")
 
         # Load cache index
         with open(os.path.join(cache_dir, "index.json")) as f:

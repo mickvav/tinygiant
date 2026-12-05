@@ -173,6 +173,24 @@ tinygiant-server \
 # POST http://127.0.0.1:8000/v1/chat/completions
 ```
 
+### Context window & KV cache RAM (`--max-context`)
+
+Both `tinygiant` and `tinygiant-server` accept `--max-context N` (default `4096`). Host KV is pre-allocated in `float32` across all layers:
+
+```text
+host KV bytes = 2 (K + V) × n_layers × n_kv_heads × head_dim × 4 bytes × max_context
+```
+
+For Qwen3-30B-A3B (`48` layers, `4` KV heads, `head_dim = 128`), that is **192 KiB/token** (plus `512 B/token` for the RoPE `cos`/`sin` tables):
+
+| `--max-context` | Host KV cache | Notes |
+|----------------:|--------------:|-------|
+| `4096` (default) | **768 MiB** | Fits comfortably alongside ~3 GiB base weights + pinned experts on 8–16 GiB laptops |
+| `8192` | **1.5 GiB** | Practical for 16 GiB machines |
+| `262144` (native limit) | **48 GiB** | Exceeds 16–32 GiB laptops; requires high-RAM hosts |
+
+To prevent accidental OOMs, TinyGiant warns when host KV exceeds **25%** of detected system RAM and fails closed above **50%** of detected RAM. Pass `--allow-large-context` (or set `"allow_large_context": true` in server `--config`) if you explicitly want to override the RAM cap. Note that `--profile hybrid` (Metal) also allocates device KV of the same size before releasing host KV.
+
 ### Package entry points
 
 | Command | Role |

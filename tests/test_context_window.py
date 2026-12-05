@@ -390,6 +390,93 @@ class TestEngineAndCliContextEnforcement(unittest.TestCase):
                 self.assertIn("Calibration requires 20 tokens", err.getvalue())
                 mock_engine.assert_not_called()
 
+    def test_kv_cache_formula_and_ram_guard(self):
+        from tinygiant.engine import check_kv_ram_budget, estimate_kv_cache_bytes
+
+        # Default Qwen3-30B-A3B shape: 48 layers, 4 KV heads, head_dim 128, fp32
+        self.assertEqual(estimate_kv_cache_bytes(4096), 768 * 1024 * 1024)
+        self.assertEqual(estimate_kv_cache_bytes(8192), int(1.5 * (1024 ** 3)))
+        self.assertEqual(estimate_kv_cache_bytes(262144), 48 * (1024 ** 3))
+
+        # Parameterized model shapes scale linearly
+        self.assertEqual(
+            estimate_kv_cache_bytes(1024, n_layers=32, n_kv_heads=8, head_dim=64),
+            2 * 32 * 8 * 64 * 4 * 1024,
+        )
+
+        # 4096 tokens (0.75 GiB) on 16 GiB RAM -> clean, no warning
+        kv_gib, warn = check_kv_ram_budget(4096, ram_gib=16.0)
+        self.assertAlmostEqual(kv_gib, 0.75)
+        self.assertIsNone(warn)
+
+        # 32768 tokens (6.0 GiB) on 16 GiB RAM -> >25% warning, <=50% allowed
+        kv_gib, warn = check_kv_ram_budget(32768, ram_gib=16.0)
+        self.assertAlmostEqual(kv_gib, 6.0)
+        self.assertIsNotNone(warn)
+        self.assertIn("6.00 GiB", warn)
+
+        # 262144 tokens (48 GiB) on 16 GiB RAM -> fails closed unless overridden
+        with self.assertRaises(ValueError) as ctx:
+            check_kv_ram_budget(262144, ram_gib=16.0)
+        self.assertIn("48.00 GiB", str(ctx.exception))
+        self.assertIn("--allow-large-context", str(ctx.exception))
+
+        kv_gib, warn = check_kv_ram_budget(
+            262144, ram_gib=16.0, allow_large_context=True
+        )
+        self.assertAlmostEqual(kv_gib, 48.0)
+        self.assertIsNotNone(warn)
+
+    def test_cli_and_server_reject_oversize_kv_and_render_help(self):
+        import contextlib
+        import io
+        from unittest import mock
+        import tinygiant.cli as cli_mod
+        import tinygiant.server as srv_mod
+
+        # Verify argparse help formatting works (escaped %% in help strings)
+        for fn in (cli_mod.cmd_generate, srv_mod.cmd_serve):
+            buf = io.StringIO()
+            with mock.patch("sys.argv", ["prog", "--help"]), \
+                 contextlib.redirect_stdout(buf):
+                with self.assertRaises(SystemExit) as cm:
+                    fn()
+                self.assertEqual(cm.exception.code, 0)
+            self.assertIn("--allow-large-context", buf.getvalue())
+            self.assertIn("768 MiB", buf.getvalue())
+
+        # Verify server cmd_serve rejects oversized --max-context before loading tokenizer/model
+        with mock.patch("sys.argv", [
+                "tinygiant-server",
+                "--model", "dummy.gguf",
+                "--cache", "dummy_cache",
+                "--max-context", "262144",
+             ]), \
+             mock.patch("tinygiant.engine.probe_ram_gib", return_value=16.0), \
+             mock.patch.object(srv_mod, "_init_tokenizer") as mock_tok, \
+             mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            with self.assertRaises(SystemExit) as cm:
+                srv_mod.cmd_serve()
+            self.assertEqual(cm.exception.code, 1)
+            self.assertIn("--allow-large-context", err.getvalue())
+            mock_tok.assert_not_called()
+
+        # Verify CLI cmd_generate rejects oversized --max-context before loading tokenizer/model
+        with mock.patch("sys.argv", [
+                "tinygiant",
+                "--model", "dummy.gguf",
+                "--cache", "dummy_cache",
+                "--max-context", "262144",
+             ]), \
+             mock.patch("tinygiant.engine.probe_ram_gib", return_value=16.0), \
+             mock.patch.object(cli_mod, "_tokenize") as mock_tok, \
+             mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            with self.assertRaises(SystemExit) as cm:
+                cli_mod.cmd_generate()
+            self.assertEqual(cm.exception.code, 1)
+            self.assertIn("--allow-large-context", err.getvalue())
+            mock_tok.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

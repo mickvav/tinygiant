@@ -19,7 +19,7 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 import numpy as np
 
 from ._constants import N_LAYERS
-from .engine import NWSEngine
+from .engine import NWSEngine, add_context_args, check_kv_ram_budget
 
 # Qwen3 chat template tokens
 IM_START = "<|im_start|>"
@@ -363,12 +363,7 @@ def cmd_serve():
     parser.add_argument("--calibrate", type=int, default=10, help="Calibration tokens")
     parser.add_argument("--model-name", default="tinygiant-qwen3-30b",
                         help="Model name in API responses")
-    parser.add_argument("--max-context", type=int, default=4096,
-                        help=(
-                            "Maximum context window in tokens (prompt + completion). "
-                            "Larger values increase RAM usage for the KV cache. "
-                            "Must not exceed the model's native limit (default: 4096)."
-                        ))
+    add_context_args(parser)
     parser.add_argument("--config", help="Path to JSON config file")
     parser.add_argument(
         "--profile",
@@ -403,9 +398,22 @@ def cmd_serve():
             args.profile = cfg["profile"]
         if args.max_context == 4096 and "max_context" in cfg:
             args.max_context = int(cfg["max_context"])
+        if not args.allow_large_context and "allow_large_context" in cfg:
+            args.allow_large_context = bool(cfg["allow_large_context"])
 
     if not args.model or not args.cache:
         parser.error("--model and --cache are required (via CLI or --config)")
+
+    if args.max_context < 1:
+        print(f"ERROR: --max-context must be >= 1, got {args.max_context}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        check_kv_ram_budget(
+            args.max_context, allow_large_context=args.allow_large_context, warn=False
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
 
     model_path = os.path.expanduser(args.model)
     cache_dir = os.path.expanduser(args.cache)
@@ -432,8 +440,17 @@ def cmd_serve():
     print(f"  {decision.reason}")
 
     # Init engine
-    _engine = NWSEngine(model_path, cache_dir, profile=decision.selected,
-                        max_context=args.max_context)
+    try:
+        _engine = NWSEngine(
+            model_path,
+            cache_dir,
+            profile=decision.selected,
+            max_context=args.max_context,
+            allow_large_context=args.allow_large_context,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
 
     # Calibrate and pin
     cal_prompt = "The key insight about mixture-of-experts models is that"

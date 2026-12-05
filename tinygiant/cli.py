@@ -34,7 +34,7 @@ def _add_profile_arg(parser):
 
 def cmd_generate():
     from ._constants import N_LAYERS
-    from .engine import NWSEngine
+    from .engine import NWSEngine, add_context_args, check_kv_ram_budget
     from .profile import resolve_runtime_profile
 
     parser = argparse.ArgumentParser(
@@ -51,12 +51,7 @@ def cmd_generate():
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--top-p", type=float, default=0.9)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--max-context", type=int, default=4096,
-                        help=(
-                            "Maximum context window in tokens (prompt + completion). "
-                            "Larger values increase RAM usage for the KV cache. "
-                            "Must not exceed the model's native limit (default: 4096)."
-                        ))
+    add_context_args(parser)
     _add_profile_arg(parser)
     args = parser.parse_args()
 
@@ -68,6 +63,13 @@ def cmd_generate():
         sys.exit(1)
     if args.calibrate < 0:
         print(f"ERROR: --calibrate must be >= 0, got {args.calibrate}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        check_kv_ram_budget(
+            args.max_context, allow_large_context=args.allow_large_context, warn=False
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
 
     model_path = os.path.expanduser(args.model)
@@ -115,8 +117,13 @@ def cmd_generate():
 
     # Build engine
     try:
-        engine = NWSEngine(model_path, cache_dir, profile=decision.selected,
-                           max_context=args.max_context)
+        engine = NWSEngine(
+            model_path,
+            cache_dir,
+            profile=decision.selected,
+            max_context=args.max_context,
+            allow_large_context=args.allow_large_context,
+        )
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
